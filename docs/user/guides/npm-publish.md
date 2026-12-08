@@ -151,3 +151,29 @@ curl https://pulp.example.com/npm/default/my-npm-repo/-/ping
 curl -u admin:password https://pulp.example.com/npm/default/my-npm-repo/-/whoami
 # Returns: {"username": "admin"}
 ```
+
+`GET /-/whoami` is answered on the distribution's content URL as well, because npm clients
+resolve a token identity against the registry URL they are configured with, and clients such as
+Artifactory abort when the endpoint is missing:
+
+```bash
+curl -u admin:password https://pulp.example.com/pulp/content/default/my-npm-repo/-/whoami
+# Returns: {"username": "admin"}
+```
+
+An anonymous request is answered with `401` and a `WWW-Authenticate` challenge, a request the
+distribution's content guard denies with `403`, and a base path without an npm distribution with
+`404`. Answers are never cached (`Cache-Control: no-store`), since they describe one client's
+identity.
+
+### Deployments that authenticate from a header
+
+When the content app is authenticated by a gateway assertion instead of an `Authorization` header,
+DRF authentication does not populate a user and `/-/whoami` cannot report a username. Such a
+deployment names a callable in the `NPM_WHOAMI_USERNAME_RESOLVER` setting; it receives the request
+and returns the username to report, or `None` to answer `401`:
+
+```python
+NPM_WHOAMI_USERNAME_RESOLVER = "my_deployment.identity.whoami_username"
+```
+

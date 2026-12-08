@@ -1,9 +1,10 @@
 from urllib.parse import urlparse
 
 from aiohttp import web
-from aiohttp.web_exceptions import HTTPNotFound, HTTPUnauthorized
+from aiohttp.web_exceptions import HTTPForbidden, HTTPNotFound, HTTPUnauthorized
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.utils.module_loading import import_string
 
 from pulpcore.plugin.content import Handler, app
 from pulpcore.plugin.util import get_domain
@@ -18,14 +19,41 @@ if settings.DOMAIN_ENABLED:
 # a CDN or Pulp's own content cache.
 _NO_STORE_HEADERS = {
     "Cache-Control": "no-store, private",
-    "Vary": "Authorization, X-RH-IDENTITY",
+    "Vary": "Authorization",
 }
 
 
 def _authentication_challenge_headers():
     """Build the challenge a 401 response is required to carry (RFC 9110 section 15.5.2)."""
-    realm = urlparse(settings.CONTENT_ORIGIN).hostname or "pulp-content"
+    realm = urlparse(settings.CONTENT_ORIGIN or "").hostname or "pulp-content"
     return {"WWW-Authenticate": f'Basic realm="{realm}"'}
+
+
+def _default_username(request):
+    """Report the identity DRF authentication resolved for the content app."""
+    user = request.get("user")
+    if user and user.is_authenticated:
+        return user.username
+    return None
+
+
+async def _resolve_username(request):
+    """
+    Resolve the username to report for the request.
+
+    Deployments that authenticate the content app from a header, a client certificate or another
+    gateway assertion can name a callable in the ``NPM_WHOAMI_USERNAME_RESOLVER`` setting. It
+    receives the request and returns the username to report, or ``None`` to answer 401. Without
+    that setting the identity DRF authentication resolved is reported.
+
+    The callable runs in a worker thread, so it may query the database.
+    """
+    resolver = getattr(settings, "NPM_WHOAMI_USERNAME_RESOLVER", None)
+    if not resolver:
+        return _default_username(request)
+    if isinstance(resolver, str):
+        resolver = import_string(resolver)
+    return await sync_to_async(resolver, thread_sensitive=True)(request)
 
 
 def _match_distribution(base_path):
@@ -50,31 +78,43 @@ async def whoami(request):
         request (aiohttp.web.Request): The request for the registry meta endpoint.
 
     Returns:
-        aiohttp.web.Response: ``{"username": <name>}`` for an authenticated request.
+        aiohttp.web.Response: ``{"username": <name>}`` for an identified request.
 
     Raises:
         HTTPNotFound: When no npm distribution serves the requested base path.
-        HTTPUnauthorized: When the request carries no valid credentials.
+        HTTPUnauthorized: When the request carries no identity.
         HTTPForbidden: When the distribution's content guard denies the request.
     """
-    base_path = request.match_info["path"].rstrip("/")
+    base_path = request.match_info["path"].strip("/")
     distribution = await sync_to_async(_match_distribution, thread_sensitive=True)(base_path)
     if distribution is None:
-        raise HTTPNotFound(reason=f"No npm distribution with base path '{base_path}'.")
+        # Not an npm distribution: leave the request to the content handler, which may serve a
+        # published file whose path ends in "-/whoami".
+        suffix = "-/whoami/" if request.path.endswith("/-/whoami/") else "-/whoami"
+        try:
+            return await Handler()._match_and_stream(f"{base_path}/{suffix}", request)
+        except HTTPNotFound as exc:
+            exc.headers.update(_NO_STORE_HEADERS)
+            raise
 
     if distribution.content_guard_id:
         # Delegate to pulpcore so guard semantics and any deployment specific authentication
-        # challenge stay identical to content serving. Raises for a denied request.
-        await sync_to_async(Handler._permit, thread_sensitive=True)(request, distribution)
+        # challenge stay identical to content serving. Raises uncacheable errors for a denied
+        # request, so annotate them before they leave the app.
+        try:
+            await sync_to_async(Handler._permit, thread_sensitive=True)(request, distribution)
+        except (HTTPUnauthorized, HTTPForbidden) as exc:
+            exc.headers.update(_NO_STORE_HEADERS)
+            raise
 
-    user = request.get("user")
-    if not user or not user.is_authenticated:
+    username = await _resolve_username(request)
+    if not username:
         raise HTTPUnauthorized(
             reason="Authentication required.",
             headers={**_NO_STORE_HEADERS, **_authentication_challenge_headers()},
         )
 
-    return web.json_response({"username": user.username}, headers=_NO_STORE_HEADERS)
+    return web.json_response({"username": username}, headers=_NO_STORE_HEADERS)
 
 
 # Registered at import time, i.e. before pulpcore adds its ``{path:.+}`` content route, so this

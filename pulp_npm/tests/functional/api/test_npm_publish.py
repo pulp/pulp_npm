@@ -387,11 +387,87 @@ def test_whoami_content_not_shared_between_users(npm_distribution_factory, gen_u
 
 @pytest.mark.parallel
 def test_whoami_content_unknown_distribution(npm_distribution_factory):
-    """A base path without an npm distribution is a 404, not an answer."""
+    """A base path without an npm distribution is a 404 and is not cached."""
     distro = npm_distribution_factory()
     url = urljoin(distro.base_url, f"missing-{uuid.uuid4().hex}/-/whoami")
-    status, text, _headers = _run(_get_with_headers(url, auth=_pulp_auth()))
+    status, text, headers = _run(_get_with_headers(url, auth=_pulp_auth()))
 
+    assert status == 404, text
+    assert "no-store" in headers.get("Cache-Control", "")
+
+
+@pytest.mark.parallel
+def test_whoami_content_bad_credentials(npm_distribution_factory):
+    """Wrong credentials are challenged like anonymous access, not accepted."""
+    distro = npm_distribution_factory()
+    status, text, headers = _run(
+        _get_with_headers(_content_whoami_url(distro), auth=_basic_auth("nobody", "wrong"))
+    )
+
+    assert status == 401, text
+    assert headers.get("WWW-Authenticate", "").lower().startswith("basic ")
+
+
+@pytest.mark.parallel
+def test_whoami_content_nested_base_path(npm_distribution_factory):
+    """A multi-segment base path (e.g. "team/repo") is matched across slashes."""
+    distro = npm_distribution_factory(base_path=f"team/{uuid.uuid4().hex}")
+    status, text, _headers = _run(_get_with_headers(_content_whoami_url(distro), auth=_pulp_auth()))
+
+    assert status == 200, text
+    assert "username" in json.loads(text)
+
+
+@pytest.mark.parallel
+def test_whoami_content_guarded_distribution(
+    npm_bindings,
+    npm_distribution_factory,
+    gen_user,
+    gen_object_with_cleanup,
+    pulpcore_bindings,
+    monitor_task,
+):
+    """A content guard decides before an answer is produced: 403 unless permitted."""
+    distro = npm_distribution_factory()
+    guard = gen_object_with_cleanup(
+        pulpcore_bindings.ContentguardsRbacApi, {"name": str(uuid.uuid4())}
+    )
+    monitor_task(
+        npm_bindings.DistributionsNpmApi.partial_update(
+            distro.pulp_href, {"content_guard": guard.pulp_href}
+        ).task
+    )
+    url = _content_whoami_url(distro)
+
+    status, text, _headers = _run(_get_with_headers(url))
+    assert status == 403, text
+
+    unauthorized = gen_user()
+    status, text, _headers = _run(
+        _get_with_headers(url, auth=_basic_auth(unauthorized.username, unauthorized.password))
+    )
+    assert status == 403, text
+
+    status, text, _headers = _run(_get_with_headers(url, auth=_pulp_auth()))
+    assert status == 200, text
+
+
+@pytest.mark.parallel
+def test_whoami_content_isolated_per_domain(
+    npm_distribution_factory, domain_factory, pulp_settings
+):
+    """A distribution is only reported in its own domain; another domain gets a 404."""
+    if not pulp_settings.DOMAIN_ENABLED:
+        pytest.skip("Domains are not enabled")
+
+    domain = domain_factory()
+    distro = npm_distribution_factory(pulp_domain=domain.name)
+
+    status, text, _headers = _run(_get_with_headers(_content_whoami_url(distro), auth=_pulp_auth()))
+    assert status == 200, text
+
+    other_domain_url = _content_whoami_url(distro).replace(f"/{domain.name}/", "/default/")
+    status, text, _headers = _run(_get_with_headers(other_domain_url, auth=_pulp_auth()))
     assert status == 404, text
 
 

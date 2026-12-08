@@ -8,6 +8,7 @@ import json
 import os
 import tarfile
 import uuid
+from urllib.parse import urljoin
 
 import aiohttp
 import pytest
@@ -99,6 +100,14 @@ async def _get(url, auth=None):
         async with session.get(url, ssl=False) as resp:
             text = await resp.text()
             return resp.status, text
+
+
+async def _get_with_headers(url, auth=None):
+    """Fetch a URL and return status, body and headers; ``auth=None`` sends no credentials."""
+    async with aiohttp.ClientSession(auth=auth) as session:
+        async with session.get(url, ssl=False) as resp:
+            text = await resp.text()
+            return resp.status, text, dict(resp.headers)
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +315,84 @@ def test_whoami_authenticated(npm_distribution_factory, pulp_settings):
     data = json.loads(text)
     assert "username" in data
     assert data["username"] == os.environ.get("ADMIN_USERNAME", "admin")
+
+
+# ---------------------------------------------------------------------------
+# Content app whoami (the URL clients configure as their npm registry)
+# ---------------------------------------------------------------------------
+
+
+def _content_whoami_url(distribution, suffix="-/whoami"):
+    """Build a registry meta-endpoint URL on the distribution's content path."""
+    return urljoin(distribution.base_url, suffix)
+
+
+def _basic_auth(username, password):
+    return aiohttp.BasicAuth(username, password)
+
+
+@pytest.mark.parallel
+def test_whoami_content_authenticated(npm_distribution_factory):
+    """GET /-/whoami on the content path returns the username and is never cached."""
+    distro = npm_distribution_factory()
+    status, text, headers = _run(_get_with_headers(_content_whoami_url(distro), auth=_pulp_auth()))
+
+    assert status == 200, text
+    assert json.loads(text) == {"username": os.environ.get("ADMIN_USERNAME", "admin")}
+    assert "no-store" in headers.get("Cache-Control", "")
+    assert "Authorization" in headers.get("Vary", "")
+
+
+@pytest.mark.parallel
+def test_whoami_content_trailing_slash(npm_distribution_factory):
+    """GET /-/whoami/ (trailing slash) is answered too, not treated as a package path."""
+    distro = npm_distribution_factory()
+    status, text, _headers = _run(
+        _get_with_headers(_content_whoami_url(distro, "-/whoami/"), auth=_pulp_auth())
+    )
+
+    assert status == 200, text
+    assert "username" in json.loads(text)
+
+
+@pytest.mark.parallel
+def test_whoami_content_anonymous(npm_distribution_factory):
+    """An anonymous request is challenged with 401 and a WWW-Authenticate header."""
+    distro = npm_distribution_factory()
+    status, text, headers = _run(_get_with_headers(_content_whoami_url(distro)))
+
+    assert status == 401, text
+    assert headers.get("WWW-Authenticate", "").lower().startswith("basic ")
+    assert "no-store" in headers.get("Cache-Control", "")
+
+
+@pytest.mark.parallel
+def test_whoami_content_not_shared_between_users(npm_distribution_factory, gen_user):
+    """Consecutive whoami requests return each caller's own identity, never a cached one."""
+    distro = npm_distribution_factory()
+    alice = gen_user()
+    url = _content_whoami_url(distro)
+
+    admin_status, admin_text, _admin_headers = _run(_get_with_headers(url, auth=_pulp_auth()))
+    alice_status, alice_text, alice_headers = _run(
+        _get_with_headers(url, auth=_basic_auth(alice.username, alice.password))
+    )
+
+    assert admin_status == 200, admin_text
+    assert alice_status == 200, alice_text
+    assert json.loads(admin_text)["username"] == os.environ.get("ADMIN_USERNAME", "admin")
+    assert json.loads(alice_text)["username"] == alice.username
+    assert "no-store" in alice_headers.get("Cache-Control", "")
+
+
+@pytest.mark.parallel
+def test_whoami_content_unknown_distribution(npm_distribution_factory):
+    """A base path without an npm distribution is a 404, not an answer."""
+    distro = npm_distribution_factory()
+    url = urljoin(distro.base_url, f"missing-{uuid.uuid4().hex}/-/whoami")
+    status, text, _headers = _run(_get_with_headers(url, auth=_pulp_auth()))
+
+    assert status == 404, text
 
 
 @pytest.mark.parallel

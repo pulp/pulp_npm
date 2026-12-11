@@ -10,3 +10,4 @@ include pulp_npm/app/webserver_snippets/*
 exclude releasing.md
 
 exclude .gitleaks.toml
+exclude ci_requirements.txt

@@ -60,6 +60,7 @@ pulp_settings_azure:
 pulp_settings_gcp:
   domain_enabled: true
 pulp_settings_s3:
+  ENABLE_V4_API: true
   MEDIA_ROOT: ""
   STORAGES:
     default:

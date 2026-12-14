@@ -1,3 +1,0 @@
-Added support for the npm registry meta endpoint ``GET <registry>/-/whoami`` to the content
-app, so clients that resolve a token identity against the published distribution URL (Artifactory,
-``npm whoami``, ``npm access``, ``npm star``) no longer get a 404 and abort.

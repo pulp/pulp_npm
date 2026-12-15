@@ -16,6 +16,7 @@ from pulpcore.plugin.models import (
 )
 from pulpcore.plugin.util import get_domain_pk
 
+from .packument import PackumentResponse
 from .utils import (
     PACKUMENT_MANIFEST_FIELDS,
     extract_npm_metadata_from_artifact,
@@ -149,31 +150,41 @@ class NpmDistribution(Distribution, AutoAddObjPermsMixin):
         ]
 
     def content_handler(self, path):
-        data = {}
-
-        if not self.repository:
-            return None
-
-        repository_version = self.repository_version
-        if not repository_version:
-            repository_version = self.repository.latest_version()
-
-        content = repository_version.content
+        # A name+version path is a tarball request, handled by normal artifact lookup.
+        # An unparsable path (name is None) is not a packument request either.
         name, version = extract_package_info(path)
-        if name and version:
+        if not name or version:
             return None
 
-        packages = Package.objects.filter(name=name, pk__in=content)
+        repository_version = None
+        if self.repository:
+            repository_version = self.repository_version or self.repository.latest_version()
 
-        if not packages:
-            return None
+        packages = (
+            Package.objects.filter(name=name, pk__in=repository_version.content)
+            if repository_version is not None
+            else Package.objects.none()
+        )
 
-        data["name"] = name
-        data["versions"] = {}
-        versions = []
+        local = self._packument_from_local_packages(name, packages) if packages else None
 
+        if local or not self.remote:
+            if local is None:
+                return None
+            return Response(body=json.dumps(local), content_type="application/json")
+
+        # The upstream fetch must not run on this thread; see pulp_npm.app.packument.
+        # Answering here also keeps pulpcore's pull-through from fetching the URL again.
+        return PackumentResponse(
+            remote=self.remote.cast(),
+            name=name,
+            tarball_url_prefix=self._tarball_url_prefix(),
+        )
+
+    def _tarball_url_prefix(self):
+        """Base URL under which this distribution serves package tarballs."""
         if settings.DOMAIN_ENABLED:
-            prefix_url = "{}/".format(
+            return "{}/".format(
                 urlpath_sanitize(
                     settings.CONTENT_ORIGIN,
                     settings.CONTENT_PATH_PREFIX,
@@ -181,14 +192,18 @@ class NpmDistribution(Distribution, AutoAddObjPermsMixin):
                     self.base_path,
                 )
             )
-        else:
-            prefix_url = "{}/".format(
-                urlpath_sanitize(
-                    settings.CONTENT_ORIGIN,
-                    settings.CONTENT_PATH_PREFIX,
-                    self.base_path,
-                )
+        return "{}/".format(
+            urlpath_sanitize(
+                settings.CONTENT_ORIGIN,
+                settings.CONTENT_PATH_PREFIX,
+                self.base_path,
             )
+        )
+
+    def _packument_from_local_packages(self, name, packages):
+        data = {"name": name, "versions": {}}
+        versions = []
+        prefix_url = self._tarball_url_prefix()
 
         # Pull the stored checksums alongside the packages so `dist` can carry
         # integrity data, and so this stays one query rather than one per version.
@@ -248,5 +263,4 @@ class NpmDistribution(Distribution, AutoAddObjPermsMixin):
             latest = versions[-1]
         data["dist-tags"] = {"latest": latest}
 
-        serialized_data = json.dumps(data)
-        return Response(body=serialized_data, content_type="application/json")
+        return data

@@ -4,6 +4,7 @@ import uuid
 from collections import defaultdict
 
 import pytest
+from aiohttp import web
 
 from pulpcore.tests.functional.utils import BindingsNamespace
 
@@ -94,6 +95,24 @@ def npm_package_url(npm_fixtures_root, npm_fixture_server):
     (metadata_dir / pkg_version).write_text(json.dumps(metadata))
 
     return npm_fixture_server.make_url(f"/{pkg_name}/{pkg_version}")
+
+
+@pytest.fixture
+def npm_registry(gen_threaded_aiohttp_server):
+    """A registry serving canned responses: ``registry.routes[path] = (status, body)``."""
+    routes = {}
+    requests = []
+
+    async def handler(request):
+        requests.append(request.path)
+        status, body = routes.get(request.path, (404, b""))
+        return web.Response(status=status, body=body)
+
+    app = web.Application()
+    app.add_routes([web.get("/{tail:.*}", handler)])
+    server = gen_threaded_aiohttp_server(app, None, requests)
+    server.routes = routes
+    return server
 
 
 @pytest.fixture(scope="function")

@@ -8,6 +8,16 @@
 
 [//]: # (towncrier release notes start)
 
+## 0.12.0 (2026-12-14) {: #0.12.0 }
+
+#### Bugfixes {: #0.12.0-bugfix }
+
+- Added support for the npm registry meta endpoint ``GET <registry>/-/whoami`` to the content
+  app, so clients that resolve a token identity against the published distribution URL (Artifactory,
+  ``npm whoami``, ``npm access``, ``npm star``) no longer get a 404 and abort.
+
+---
+
 ## 0.11.0 (2026-11-11) {: #0.11.0 }
 
 #### Features {: #0.11.0-feature }

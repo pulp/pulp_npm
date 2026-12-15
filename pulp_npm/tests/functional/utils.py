@@ -108,3 +108,27 @@ def http_get_with_headers(url):
                 return await response.content.read(), dict(response.headers)
 
     return asyncio.run(_send_request())
+
+
+def serve_npm_versions(registry, name, versions, dist_tags):
+    """Serve ``name``'s packument and tarballs from the ``npm_registry`` fixture.
+
+    Returns the tarball bytes by version.
+    """
+    tarballs = {version: build_npm_tgz(name=name, version=version) for version in versions}
+    packument = {
+        "name": name,
+        "dist-tags": dist_tags,
+        "versions": {
+            version: {
+                "name": name,
+                "version": version,
+                "dist": {"tarball": registry.make_url(f"/{name}/-/{name}-{version}.tgz")},
+            }
+            for version in versions
+        },
+    }
+    registry.routes[f"/{name}"] = (200, json.dumps(packument).encode())
+    for version, tgz in tarballs.items():
+        registry.routes[f"/{name}/-/{name}-{version}.tgz"] = (200, tgz)
+    return tarballs

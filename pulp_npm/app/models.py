@@ -168,7 +168,8 @@ class NpmDistribution(Distribution, AutoAddObjPermsMixin):
 
         local = self._packument_from_local_packages(name, packages) if packages else None
 
-        if local or not self.remote:
+        # Uploaded (private) names are never looked up upstream.
+        if not self.remote or (local and not self._pulled_through(packages)):
             if local is None:
                 return None
             return Response(body=json.dumps(local), content_type="application/json")
@@ -179,7 +180,12 @@ class NpmDistribution(Distribution, AutoAddObjPermsMixin):
             remote=self.remote.cast(),
             name=name,
             tarball_url_prefix=self._tarball_url_prefix(),
+            local=local,
         )
+
+    def _pulled_through(self, packages):
+        """Whether every package was pulled through from this distribution's remote."""
+        return not packages.exclude(contentartifact__remoteartifact__remote=self.remote).exists()
 
     def _tarball_url_prefix(self):
         """Base URL under which this distribution serves package tarballs."""

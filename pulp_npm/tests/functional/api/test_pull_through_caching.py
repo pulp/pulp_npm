@@ -1,11 +1,16 @@
 import json
+import time
 import uuid
 
 import pytest
 from aiohttp.client_exceptions import ClientResponseError
 
 from pulp_npm.tests.functional.constants import NPM_FIXTURE_URL
-from pulp_npm.tests.functional.utils import http_get_with_headers, publish_npm_versions
+from pulp_npm.tests.functional.utils import (
+    http_get_with_headers,
+    publish_npm_versions,
+    serve_npm_versions,
+)
 
 
 def test_pull_through_install(
@@ -100,6 +105,108 @@ def test_packument_from_local_packages(
         tarball_url = version_metadata["dist"]["tarball"]
         assert tarball_url == f"{distro.base_url}{pkg_name}/-/{base_name}-{version}.tgz"
         assert len(http_get(tarball_url)) > 0
+
+
+def test_pull_through_with_repository_keeps_upstream_listing(
+    npm_bindings,
+    npm_registry,
+    npm_remote_factory,
+    npm_repository_factory,
+    npm_distribution_factory,
+    http_get,
+):
+    """Once one version is cached, the others stay listed and installable via Pulp (#380)."""
+    pkg_name = f"merge-{uuid.uuid4().hex[:8]}"
+    tarballs = serve_npm_versions(
+        npm_registry, pkg_name, ["1.0.0", "2.0.0"], {"latest": "2.0.0", "legacy": "1.0.0"}
+    )
+    remote = npm_remote_factory(url=npm_registry.make_url("/"))
+    repo = npm_repository_factory()
+    distro = npm_distribution_factory(repository=repo.pulp_href, remote=remote.pulp_href)
+
+    before = json.loads(http_get(f"{distro.base_url}{pkg_name}"))
+    assert http_get(before["versions"]["2.0.0"]["dist"]["tarball"]) == tarballs["2.0.0"]
+    _wait_for_cached_version(npm_bindings, repo, pkg_name, "2.0.0")
+
+    packument_requests = npm_registry.requests_record.count(f"/{pkg_name}")
+    after = json.loads(http_get(f"{distro.base_url}{pkg_name}"))
+    # The cached name still asks upstream, rather than listing only what is cached.
+    assert npm_registry.requests_record.count(f"/{pkg_name}") == packument_requests + 1
+    assert set(after["versions"]) == {"1.0.0", "2.0.0"}
+    assert after["dist-tags"] == {"latest": "2.0.0", "legacy": "1.0.0"}
+    assert after["versions"]["2.0.0"] == before["versions"]["2.0.0"]
+
+    tarball_url = after["versions"]["1.0.0"]["dist"]["tarball"]
+    assert tarball_url == f"{distro.base_url}{pkg_name}/-/{pkg_name}-1.0.0.tgz"
+    assert http_get(tarball_url) == tarballs["1.0.0"]
+    _wait_for_cached_version(npm_bindings, repo, pkg_name, "1.0.0")
+
+
+def _wait_for_cached_version(npm_bindings, repo, package, version, timeout=60):
+    """Wait for the pull-through task to add ``package@version`` to the repository."""
+    deadline = time.monotonic() + timeout
+    while True:
+        latest = npm_bindings.RepositoriesNpmApi.read(repo.pulp_href).latest_version_href
+        cached = npm_bindings.ContentPackagesApi.list(name=package, repository_version=latest)
+        if any(package_unit.version == version for package_unit in cached.results):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"'{package}@{version}' was not added to the repository within {timeout}s"
+            )
+        time.sleep(1)
+
+
+@pytest.mark.parallel
+def test_packument_of_published_package_ignores_upstream(
+    npm_remote_factory, npm_repository_factory, npm_distribution_factory, pulp_settings, http_get
+):
+    """A published name is served locally only, even if upstream has it too."""
+    domain = "default" if pulp_settings.DOMAIN_ENABLED else None
+    remote = npm_remote_factory(url=NPM_FIXTURE_URL)
+    repo = npm_repository_factory()
+    distro = npm_distribution_factory(repository=repo.pulp_href, remote=remote.pulp_href)
+    PACKAGE = "commander"
+    local_version = f"0.0.0-local.{uuid.uuid4().hex[:8]}"
+    publish_npm_versions(distro.base_path, PACKAGE, [local_version], domain=domain)
+
+    packument = json.loads(http_get(f"{distro.base_url}{PACKAGE}"))
+
+    assert set(packument["versions"]) == {local_version}
+    assert packument["dist-tags"]["latest"] == local_version
+    tarball_url = packument["versions"][local_version]["dist"]["tarball"]
+    assert tarball_url.startswith(distro.base_url)
+    assert len(http_get(tarball_url)) > 0
+
+
+@pytest.mark.parallel
+def test_packument_served_from_local_content_when_remote_unreachable(
+    npm_bindings,
+    npm_registry,
+    npm_remote_factory,
+    npm_repository_factory,
+    npm_distribution_factory,
+    monitor_task,
+    http_get,
+):
+    """Cached versions are served while the remote is down."""
+    pkg_name = f"local-while-remote-down-{uuid.uuid4().hex[:8]}"
+    serve_npm_versions(npm_registry, pkg_name, ["1.0.0"], {"latest": "1.0.0"})
+    remote = npm_remote_factory(url=npm_registry.make_url("/"))
+    repo = npm_repository_factory()
+    distro = npm_distribution_factory(repository=repo.pulp_href, remote=remote.pulp_href)
+    http_get(f"{distro.base_url}{pkg_name}/-/{pkg_name}-1.0.0.tgz")
+    _wait_for_cached_version(npm_bindings, repo, pkg_name, "1.0.0")
+    monitor_task(
+        npm_bindings.RemotesNpmApi.partial_update(
+            remote.pulp_href, {"url": "http://npm-unreachable-fixture/"}
+        ).task
+    )
+
+    packument = json.loads(http_get(f"{distro.base_url}{pkg_name}"))
+
+    assert set(packument["versions"]) == {"1.0.0"}
+    assert packument["dist-tags"]["latest"] == "1.0.0"
 
 
 @pytest.mark.parallel

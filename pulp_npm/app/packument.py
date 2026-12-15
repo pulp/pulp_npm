@@ -23,8 +23,8 @@ logger = getLogger(__name__)
 class UpstreamPackumentError(Exception):
     """The remote did not provide a usable packument.
 
-    ``status`` is the status to answer with: 404 when the remote does not know the
-    package, 502 for any other failure.
+    ``status`` is the status to answer with when there is no local content to fall back
+    on: 404 when the remote does not know the package, 502 for any other failure.
     """
 
     def __init__(self, message, status=502):
@@ -55,6 +55,22 @@ def rewrite_upstream_packument(data, name, tarball_url_prefix):
             filename = tarball.rsplit("/", 1)[-1]
             dist["tarball"] = f"{tarball_url_prefix}{name}/-/{filename}"
     return data
+
+
+def merge_packuments(local, upstream):
+    """Upstream's packument plus local-only versions; upstream entries and tags win.
+
+    Both arguments must already be valid: ``local`` as built from repository content,
+    ``upstream`` as returned by ``rewrite_upstream_packument``.
+    """
+    merged = dict(upstream)
+    versions = dict(upstream.get("versions", {}))
+    for version, entry in local["versions"].items():
+        versions.setdefault(version, entry)
+    merged["versions"] = versions
+    if not merged.get("dist-tags"):
+        merged["dist-tags"] = local["dist-tags"]
+    return merged
 
 
 def _load_packument(path, name, tarball_url_prefix):
@@ -95,20 +111,22 @@ async def fetch_upstream_packument(remote, name, tarball_url_prefix):
 
 
 class PackumentResponse(StreamResponse):
-    """A packument that is fetched from the remote when aiohttp prepares it.
+    """A packument that is completed from the remote when aiohttp prepares it.
 
-    If the remote fails, the response is 404 or 502.
+    ``local`` is the packument built from repository content, or None. If the remote
+    fails, ``local`` is served on its own; without it the response is 404 or 502.
 
     This is a ``StreamResponse`` rather than a ``Response`` so that pulpcore's content
     cache does not store it: the upstream part changes without a new repository version.
     """
 
-    def __init__(self, *, remote, name, tarball_url_prefix):
+    def __init__(self, *, remote, name, tarball_url_prefix, local=None):
         super().__init__()
         self.content_type = "application/json"
         self._remote = remote
         self._name = name
         self._tarball_url_prefix = tarball_url_prefix
+        self._local = local
 
     async def prepare(self, request):
         if self.prepared:
@@ -132,10 +150,14 @@ class PackumentResponse(StreamResponse):
             if not isinstance(exc, UpstreamPackumentError):
                 logger.exception("Failed to fetch npm metadata for '%s'", self._name)
                 exc = UpstreamPackumentError("failed to fetch the packument from the remote")
-            elif exc.status == 404:
+            elif exc.status == 404 and self._local is None:
                 logger.info("No npm metadata for '%s': %s", self._name, exc)
             else:
                 logger.warning("Failed to fetch npm metadata for '%s': %s", self._name, exc)
-            self.set_status(exc.status)
-            return json.dumps({"error": str(exc)})
-        return await asyncio.to_thread(json.dumps, upstream)
+            if self._local is None:
+                self.set_status(exc.status)
+                return json.dumps({"error": str(exc)})
+            data = self._local
+        else:
+            data = merge_packuments(self._local, upstream) if self._local else upstream
+        return await asyncio.to_thread(json.dumps, data)

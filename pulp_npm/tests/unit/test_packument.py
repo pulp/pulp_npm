@@ -78,9 +78,11 @@ class TestRewriteUpstreamPackument(unittest.TestCase):
 class TestPackumentResponse(unittest.TestCase):
     """Serve the response through a real aiohttp app, as the content app does."""
 
-    def _request(self, outcome, method="GET"):
+    def _request(self, outcome, local=None, method="GET"):
         async def handler(request):
-            return PackumentResponse(remote=_Remote(outcome), name="pkg", tarball_url_prefix=PREFIX)
+            return PackumentResponse(
+                remote=_Remote(outcome), name="pkg", tarball_url_prefix=PREFIX, local=local
+            )
 
         async def run():
             app = web.Application()
@@ -98,7 +100,22 @@ class TestPackumentResponse(unittest.TestCase):
         self.assertTrue(headers["Content-Type"].startswith("application/json"))
         self.assertEqual(json.loads(body), _packument(PREFIX, "1.0.0"))
 
-    def test_upstream_failure(self):
+    def test_merges_with_local(self):
+        upstream = json.dumps(_packument(f"{UPSTREAM}/", "1.0.0", "2.0.0")).encode()
+        status, _, body = self._request(upstream, local=_packument(PREFIX, "2.0.0", "3.0.0"))
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(set(data["versions"]), {"1.0.0", "2.0.0", "3.0.0"})
+        self.assertEqual(data["dist-tags"], {"latest": "2.0.0"})
+
+    def test_upstream_failure_serves_local(self):
+        for outcome in (ClientConnectionError("refused"), _response_error(404), b"[]"):
+            with self.subTest(outcome=outcome), self.assertLogs("pulp_npm.app.packument"):
+                status, _, body = self._request(outcome, local=_packument(PREFIX, "1.0.0"))
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), _packument(PREFIX, "1.0.0"))
+
+    def test_upstream_failure_without_local(self):
         for outcome, expected in (
             (_response_error(404), 404),
             (ClientConnectionError("refused"), 502),

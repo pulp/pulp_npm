@@ -8,6 +8,14 @@
 
 [//]: # (towncrier release notes start)
 
+## 0.13.0 (2026-12-17) {: #0.13.0 }
+
+#### Features {: #0.13.0-feature }
+
+- Added an exact ``version`` filter to npm package content listings, composable with package name and repository version.
+
+---
+
 ## 0.12.0 (2026-12-14) {: #0.12.0 }
 
 #### Bugfixes {: #0.12.0-bugfix }

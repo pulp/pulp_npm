@@ -22,7 +22,7 @@ class NpmPackageFilter(core.ContentFilter):
 
     class Meta:
         model = models.Package
-        fields = {"name": ["exact", "in"]}
+        fields = {"name": ["exact", "in"], "version": ["exact"]}
 
 
 class NpmPackageViewSet(core.SingleArtifactContentUploadViewSet):

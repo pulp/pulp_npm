@@ -232,6 +232,81 @@ def test_upload_multiple_then_batch_add(
     assert version.content_summary.present["npm.package"]["count"] == 3
 
 
+@pytest.mark.parallel
+def test_filter_uploaded_content_by_exact_version(
+    npm_bindings, npm_repository_factory, monitor_task, tmp_path
+):
+    """Version filtering is literal and composes with full names and snapshots."""
+    short_name = f"filter-{uuid.uuid4().hex[:8]}"
+    name = f"@first/{short_name}"
+    versions = [
+        "1.0.0-rhlw.1",
+        "1.0.0-rhlw.2",
+        "1.0.0-rhlw.2+build.1",
+        "1.0.0-rhlw.2+build.2",
+    ]
+    selected_version = versions[-1]
+    coordinates = [(name, version) for version in versions]
+    coordinates += [(short_name, selected_version), (f"@second/{short_name}", selected_version)]
+    coordinates += [(name, "2.0.0")]
+    content = {}
+    for index, (package_name, version) in enumerate(coordinates):
+        tgz_bytes, _, _ = _build_npm_tgz(name=package_name, version=version)
+        path = _write_tgz_to_file(tmp_path, tgz_bytes, f"filter-{index}.tgz")
+        content[package_name, version] = npm_bindings.ContentPackagesApi.upload(file=path).pulp_href
+
+    repo = npm_repository_factory()
+    selected_href = content[name, selected_version]
+    outside_href = content[name, "2.0.0"]
+    monitor_task(
+        npm_bindings.RepositoriesNpmApi.modify(
+            repo.pulp_href,
+            {
+                "add_content_units": [
+                    href for href in content.values() if href not in (selected_href, outside_href)
+                ]
+            },
+        ).task
+    )
+    previous_snapshot = npm_bindings.RepositoriesNpmApi.read(repo.pulp_href).latest_version_href
+    monitor_task(
+        npm_bindings.RepositoriesNpmApi.modify(
+            repo.pulp_href, {"add_content_units": [selected_href]}
+        ).task
+    )
+    snapshot = npm_bindings.RepositoriesNpmApi.read(repo.pulp_href).latest_version_href
+    packages = npm_bindings.ContentPackagesApi
+
+    for package_name, version in coordinates[:-1]:
+        page = packages.list(name=package_name, version=version, repository_version=snapshot)
+        assert page.count == 1
+        assert [row.pulp_href for row in page.results] == [content[package_name, version]]
+
+    page = packages.list(version=selected_version, repository_version=snapshot)
+    assert page.count == 3
+    assert {row.name for row in page.results} == {name, short_name, f"@second/{short_name}"}
+
+    for version, repository_version in [
+        (selected_version, previous_snapshot),
+        ("2.0.0", snapshot),
+        ("9.9.9", snapshot),
+    ]:
+        page = packages.list(name=name, version=version, repository_version=repository_version)
+        assert page.count == 0
+        assert page.results == []
+
+    # Omitting version still lists every release, with ordinary pagination.
+    hrefs = []
+    for offset in (0, 2):
+        page = packages.list(
+            name=name, repository_version=snapshot, ordering=["version"], limit=2, offset=offset
+        )
+        assert page.count == len(versions)
+        assert len(page.results) == 2
+        hrefs.extend(row.pulp_href for row in page.results)
+    assert set(hrefs) == {content[name, version] for version in versions}
+
+
 # ---------------------------------------------------------------------------
 # Error cases
 # ---------------------------------------------------------------------------
